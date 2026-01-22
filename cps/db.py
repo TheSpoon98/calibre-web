@@ -713,6 +713,58 @@ class CalibreDB:
                 log.error_or_exception(e)
                 return None
 
+            # Import custom-column series values into the native series table and link books
+            try:
+                # Use a temporary session bound to the same engine/connection
+                TmpSession = sessionmaker(bind=engine)
+                tmp_sess = TmpSession()
+                series_cc = tmp_sess.execute(text("SELECT id FROM custom_columns WHERE datatype='series'")).fetchall()
+                for row in series_cc:
+                    ccid = row[0]
+                    # fetch mappings between books and custom_column entries
+                    try:
+                        mappings = tmp_sess.execute(
+                            text("SELECT bcl.book AS book, cc.value AS value, bcl.extra AS extra FROM books_custom_column_" +
+                                 str(ccid) + "_link bcl JOIN custom_column_" + str(ccid) + " cc ON bcl.value = cc.id")
+                        ).fetchall()
+                    except Exception:
+                        # table might not exist or be empty; skip
+                        continue
+                    for m in mappings:
+                        try:
+                            book_id = m[0]
+                            value = m[1]
+                            extra = m[2]
+                        except Exception:
+                            # older sqlite rowproxy access
+                            book_id = m['book']
+                            value = m['value']
+                            extra = m['extra']
+                        if not value:
+                            continue
+                        # find or create series entry
+                        series_obj = tmp_sess.query(Series).filter(Series.name == value).first()
+                        if not series_obj:
+                            series_obj = Series(value, value)
+                            tmp_sess.add(series_obj)
+                            tmp_sess.flush()
+                        # ensure link exists
+                        exists = tmp_sess.execute(text("SELECT 1 FROM books_series_link WHERE book = :b AND series = :s"), {"b": book_id, "s": series_obj.id}).fetchone()
+                        if not exists:
+                            tmp_sess.execute(text("INSERT INTO books_series_link (book, series) VALUES (:b, :s)"), {"b": book_id, "s": series_obj.id})
+                        # update series_index on the book if extra is present
+                        if extra is not None:
+                            try:
+                                tmp_sess.execute(text("UPDATE books SET series_index = :si WHERE id = :b"), {"si": str(extra), "b": book_id})
+                            except Exception:
+                                pass
+                try:
+                    tmp_sess.commit()
+                except Exception:
+                    tmp_sess.rollback()
+            except Exception as e:
+                log.error_or_exception(e)
+
         return scoped_session(sessionmaker(autocommit=False,
                                            autoflush=False,
                                            bind=engine, future=True))
